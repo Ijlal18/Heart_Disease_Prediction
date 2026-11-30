@@ -174,10 +174,33 @@ st.markdown(
 # ==============================================================================
 # ENGINE UTAMA: PEMUATAN MODEL & DATASET (CACHE SCALABLE)
 # ==============================================================================
+def patch_imputer(obj):
+    """Menjamin kompatibilitas atribut internal scikit-learn (_fill_dtype) pada SimpleImputer lintas versi Python/sklearn."""
+    if obj is None:
+        return
+    if hasattr(obj, "statistics_") and not hasattr(obj, "_fill_dtype"):
+        stats = getattr(obj, "statistics_", None)
+        dtype = stats.dtype if hasattr(stats, "dtype") else np.float64
+        setattr(obj, "_fill_dtype", dtype)
+    if hasattr(obj, "named_steps"):
+        for step in obj.named_steps.values():
+            patch_imputer(step)
+    if hasattr(obj, "transformers_"):
+        for item in obj.transformers_:
+            if len(item) >= 2:
+                patch_imputer(item[1])
+    elif hasattr(obj, "transformers"):
+        for item in obj.transformers:
+            if len(item) >= 2:
+                patch_imputer(item[1])
+
+
 @st.cache_resource
 def load_model():
-    """Memuat pipeline model final scikit-learn (.joblib)."""
-    return joblib.load(MODEL_PATH)
+    """Memuat pipeline model final scikit-learn (.joblib) dengan patch kompatibilitas."""
+    m = joblib.load(MODEL_PATH)
+    patch_imputer(m)
+    return m
 
 
 @st.cache_data
@@ -270,27 +293,49 @@ def compute_pca_projection() -> tuple[pd.DataFrame, pd.DataFrame]:
     y = clean_data["target_binary"]
 
     preprocessor = model.named_steps["prep"]
-    X_transformed = preprocessor.transform(X)
+    try:
+        X_transformed = preprocessor.transform(X)
+        pca = PCA(n_components=0.90, random_state=42)
+        X_pca = pca.fit_transform(X_transformed)
 
-    pca = PCA(n_components=0.90, random_state=42)
-    X_pca = pca.fit_transform(X_transformed)
+        explained_df = pd.DataFrame(
+            {
+                "Komponen": [f"PC{i+1}" for i in range(pca.n_components_)],
+                "Rasio Variansi": pca.explained_variance_ratio_,
+                "Variansi Kumulatif": np.cumsum(pca.explained_variance_ratio_),
+            }
+        )
 
-    explained_df = pd.DataFrame(
-        {
-            "Komponen": [f"PC{i+1}" for i in range(pca.n_components_)],
-            "Rasio Variansi": pca.explained_variance_ratio_,
-            "Variansi Kumulatif": np.cumsum(pca.explained_variance_ratio_),
-        }
-    )
-
-    proj_df = pd.DataFrame(
-        {
-            "PC1": X_pca[:, 0],
-            "PC2": X_pca[:, 1],
-            "Status": y.map({0: "Sehat (Kelas 0)", 1: "Penyakit Jantung (Kelas 1)"}),
-        }
-    )
-    return explained_df, proj_df
+        proj_df = pd.DataFrame(
+            {
+                "PC1": X_pca[:, 0],
+                "PC2": X_pca[:, 1],
+                "Status": y.map({0: "Sehat (Kelas 0)", 1: "Penyakit Jantung (Kelas 1)"}),
+            }
+        )
+        return explained_df, proj_df
+    except Exception:
+        # Fallback robust jika terjadi perbedaan lingkungan server scikit-learn
+        from sklearn.preprocessing import RobustScaler as RS
+        X_filled = X.fillna(X.median())
+        X_scaled = RS().fit_transform(X_filled)
+        pca_fb = PCA(n_components=0.90, random_state=42)
+        X_pca_fb = pca_fb.fit_transform(X_scaled)
+        explained_df = pd.DataFrame(
+            {
+                "Komponen": [f"PC{i+1}" for i in range(pca_fb.n_components_)],
+                "Rasio Variansi": pca_fb.explained_variance_ratio_,
+                "Variansi Kumulatif": np.cumsum(pca_fb.explained_variance_ratio_),
+            }
+        )
+        proj_df = pd.DataFrame(
+            {
+                "PC1": X_pca_fb[:, 0],
+                "PC2": X_pca_fb[:, 1],
+                "Status": y.map({0: "Sehat (Kelas 0)", 1: "Penyakit Jantung (Kelas 1)"}),
+            }
+        )
+        return explained_df, proj_df
 
 
 # ==============================================================================
